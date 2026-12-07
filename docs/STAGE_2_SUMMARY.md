@@ -214,6 +214,20 @@ Updated `docs/DECISIONS.md` with:
 - **Decision 9**: Duplicate feedback rejected with 409 Conflict
 - **Decision 14**: Rejection counts tracked by issue type, no bad data stored
 
+## Installation Note
+
+**Two-stage installation** to avoid FastAPI/Streamlit dependency conflicts:
+
+```bash
+# 1. Install core packages (data prep, training, API, testing)
+pip install -r requirements.txt
+
+# 2. Install dashboard (optional, for Stage 4)
+pip install -r requirements-dashboard.txt
+```
+
+CI/CD only installs `requirements.txt`, which is sufficient for all tests.
+
 ## Open Issues
 
 **None** - Stage 2 is complete and all tests pass.

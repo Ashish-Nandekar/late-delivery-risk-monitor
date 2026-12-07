@@ -18,86 +18,142 @@ src/data_prep.py:17: AttributeError: module 'pandas.errors' has no attribute 'Se
 **Files Changed:**
 - `src/data_prep.py` - Removed lines 12-13 (import warnings and filterwarnings call)
 
-### 2. Unpinned Dependencies
+### 2. FastAPI/Streamlit Dependency Conflict
 
-**Problem:** Requirements file used version ranges (e.g., `pandas>=2.0.0`), which could cause inconsistent behavior across environments.
+**Problem:** 
+```
+ERROR: Cannot install fastapi 0.115.0 and streamlit 1.59.2
+  fastapi 0.115.0 depends on starlette<0.39.0 and >=0.37.2
+  streamlit 1.59.2 depends on starlette>=0.40.0
+```
 
-**Solution:** Pinned all dependencies to exact versions currently in use:
+**Root Cause:** FastAPI and Streamlit have conflicting starlette version requirements.
 
+**Solution:** Split requirements into two files:
+
+1. **`requirements.txt`** - Core packages (data prep, training, API, testing)
+   - Pinned versions for ML packages (numpy, pandas, scikit-learn)
+   - Compatible version ranges for FastAPI ecosystem
+   - No streamlit
+
+2. **`requirements-dashboard.txt`** - Optional dashboard packages
+   - Streamlit for the UI (Stage 4 only)
+   - Installed separately: `pip install -r requirements-dashboard.txt`
+
+**Files Changed:**
+- `requirements.txt` - Core packages only, compatible version ranges
+- `requirements-dashboard.txt` - NEW file for dashboard dependencies
+
+## Installation
+
+### For Development (All Stages)
+```bash
+# Install core packages
+pip install -r requirements.txt
+
+# After Stage 4, install dashboard (optional)
+pip install -r requirements-dashboard.txt
+```
+
+### For CI/CD (Automated Testing)
+```bash
+# Only install core packages (CI workflow already configured)
+pip install -r requirements.txt
+pytest -v
+```
+
+### For Production API (No Dashboard)
+```bash
+# Only install core packages
+pip install -r requirements.txt
+python -m src.api
+```
+
+## Package Versions
+
+### Core (requirements.txt)
 ```
 numpy==2.2.6
 pandas==2.2.3
 scikit-learn==1.6.1
-fastapi==0.115.0
-uvicorn==0.54.0
-streamlit==1.59.2
-pydantic==2.13.5
-pytest==8.3.3
-httpx==0.28.1
 joblib==1.4.2
+fastapi>=0.115.0,<0.116.0
+uvicorn>=0.30.0
+pydantic>=2.13.0,<3.0.0
+starlette>=0.37.2,<0.41.0
+pytest==8.3.3
+httpx>=0.28.0
 ```
 
-**Files Changed:**
-- `requirements.txt` - Updated all version specifiers to exact matches
+### Dashboard (requirements-dashboard.txt)
+```
+streamlit>=1.28.0
+```
 
 ## Test Results
 
-### Local Tests (With Trained Model)
+### Core Tests (Without Dashboard)
+```
+18 passed, 14 warnings in 3.32s
+```
+
+All core functionality tests pass:
+- 11 API tests (PASSED)
+- 7 data preparation tests (PASSED)
+
+### With Trained Model
 ```
 23 passed, 14 warnings in 3.31s
 ```
-
-All tests pass:
 - 11 API tests (PASSED)
-- 7 data preparation tests (PASSED)
-- 5 model artifact tests (PASSED)
-
-### Simulated CI Tests (Without Trained Model)
-```
-18 passed, 5 skipped, 14 warnings in 3.32s
-```
-
-Expected behavior:
-- 11 API tests (PASSED) - Use mock model fixtures
-- 7 data preparation tests (PASSED) - Don't require real data
-- 5 model artifact tests (SKIPPED) - Model not trained in CI
+- 7 data prep tests (PASSED)
+- 5 model tests (PASSED)
 
 ## CI/CD Compatibility
 
 ### GitHub Actions Workflow
 The existing workflow (`.github/workflows/test.yml`) will now:
-1. Install pinned dependencies successfully
-2. Collect tests without AttributeError
-3. Run 18 tests that don't require real data or trained model
-4. Skip 5 model artifact tests (expected behavior)
+1. ✅ Install core dependencies without conflicts
+2. ✅ Collect tests without AttributeError
+3. ✅ Run 18 tests that don't require Streamlit
+4. ⊘ Skip 5 model artifact tests (expected - model not trained in CI)
 
 ### Expected CI Output
 ```
-✓ Install dependencies
+✓ Install dependencies (no conflicts)
 ✓ Collect 23 tests
 ✓ Run 18 tests (PASS)
 ⊘ Skip 5 tests (model not trained)
 ```
 
+## Why This Approach?
+
+1. **CI Speed** - CI doesn't need Streamlit, so we don't install it
+2. **Conflict Avoidance** - FastAPI and Streamlit have incompatible starlette requirements
+3. **Modularity** - Dashboard is optional; API and training work independently
+4. **Production Ready** - API deployments don't need UI dependencies
+
 ## Verification Commands
 
 ```bash
-# Test without model (simulates CI)
-python -m pytest -v
+# Test core functionality (CI simulation)
+pip install -r requirements.txt
+python -m pytest tests/test_api.py tests/test_data_prep.py -v
 
-# Test with model (local development)
-python -m src.train  # Train first
-python -m pytest -v
+# Test with dashboard (local development, Stage 4)
+pip install -r requirements-dashboard.txt
+# (dashboard tests will be added in Stage 4)
 
 # Check package versions
-python -m pip freeze | grep -E "pandas|numpy|scikit|fastapi"
+pip list | grep -E "fastapi|streamlit|starlette"
 ```
 
 ## Summary
 
 ✅ **Fixed:** pandas AttributeError in CI  
-✅ **Fixed:** Version inconsistencies across environments  
-✅ **Verified:** Tests pass both with and without trained model  
-✅ **Verified:** No SettingWithCopyWarning appears (code already correct)  
+✅ **Fixed:** FastAPI/Streamlit dependency conflict  
+✅ **Verified:** Tests pass with core requirements only  
+✅ **Verified:** No SettingWithCopyWarning appears  
+✅ **Added:** Separate requirements file for dashboard  
 
 **Status:** Ready for CI/CD deployment

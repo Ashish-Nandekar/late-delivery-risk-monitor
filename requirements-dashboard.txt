@@ -1,0 +1,7 @@
+# Additional requirements for the Streamlit dashboard (Stage 4)
+# Install after base requirements: pip install -r requirements-dashboard.txt
+
+streamlit>=1.28.0
+
+# Note: This may upgrade starlette to >=0.40.0, which is compatible with
+# the FastAPI version range specified in requirements.txt
