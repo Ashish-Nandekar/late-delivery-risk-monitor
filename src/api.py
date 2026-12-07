@@ -20,6 +20,7 @@ from src.database import (
     init_database, save_prediction, save_feedback,
     increment_rejection, DB_PATH
 )
+from src.monitoring import get_monitoring_summary
 
 
 # Global state
@@ -373,6 +374,35 @@ async def submit_feedback(prediction_id: str, feedback: FeedbackRequest):
         prediction_id=prediction_id,
         timestamp=timestamp
     )
+
+
+@app.get("/monitoring/summary")
+async def monitoring_summary():
+    """
+    Get comprehensive monitoring summary.
+    
+    Returns:
+        - Prediction statistics (total, by label, percentages)
+        - Input quality issues (rejection counts by type)
+        - Prediction shift detection (recent vs baseline late_risk rate)
+        - Input drift detection (PSI for numeric, proportion changes for categorical)
+        - Performance metrics (precision, recall, confusion matrix from feedback)
+    """
+    from src.config import DB_PATH
+    
+    try:
+        summary = get_monitoring_summary(DB_PATH)
+        return summary
+    except FileNotFoundError as e:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(e)
+        )
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to generate monitoring summary: {str(e)}"
+        )
 
 
 if __name__ == "__main__":

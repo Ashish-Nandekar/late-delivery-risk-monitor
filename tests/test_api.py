@@ -19,6 +19,10 @@ from sklearn.linear_model import LogisticRegression
 from src.api import app, load_model
 from src import config
 from src.database import init_database, get_prediction_stats, get_rejection_counts
+from src.monitoring import (
+    calculate_psi, calculate_categorical_drift,
+    detect_prediction_shift, calculate_performance_metrics
+)
 
 
 # Fixtures
@@ -361,3 +365,205 @@ def test_health_endpoint_no_model(temp_dirs):
     data = response.json()
     assert data["model_loaded"] is False
     assert "details" in data
+
+
+# Test 12: Monitoring endpoint returns summary
+def test_monitoring_endpoint(client):
+    """Test that monitoring endpoint returns comprehensive summary."""
+    # Make some predictions first
+    for i in range(5):
+        request_data = {
+            "distance_km": 300.0 + i * 10,
+            "estimated_delivery_days": 7,
+            "items_count": 2,
+            "freight_value": 25.80,
+            "product_category": "electronics",
+            "customer_state": "SP",
+            "order_weekday": i % 7
+        }
+        client.post("/predict", json=request_data)
+    
+    # Get monitoring summary
+    response = client.get("/monitoring/summary")
+    
+    assert response.status_code == 200
+    data = response.json()
+    
+    # Check structure
+    assert "prediction_stats" in data
+    assert "input_quality" in data
+    assert "prediction_shift" in data
+    assert "input_drift" in data
+    assert "performance_metrics" in data
+    
+    # Check prediction stats
+    assert data["prediction_stats"]["total_predictions"] == 5
+    
+    # Check prediction shift has required fields
+    assert "status" in data["prediction_shift"]
+    assert "explanation" in data["prediction_shift"]
+
+
+# Test 13: Insufficient feedback handling
+def test_insufficient_feedback_metrics(client):
+    """Test that insufficient feedback shows appropriate message."""
+    # Make a prediction (no feedback)
+    request_data = {
+        "distance_km": 350.5,
+        "estimated_delivery_days": 7,
+        "items_count": 2,
+        "freight_value": 25.80,
+        "product_category": "electronics",
+        "customer_state": "SP",
+        "order_weekday": 1
+    }
+    client.post("/predict", json=request_data)
+    
+    # Get monitoring
+    response = client.get("/monitoring/summary")
+    data = response.json()
+    
+    perf = data["performance_metrics"]
+    assert perf["feedback_count"] < config.MIN_FEEDBACK_FOR_METRICS
+    assert perf["precision"] is None
+    assert perf["recall"] is None
+    assert "Insufficient feedback" in perf["message"]
+
+
+# Test 14: Performance metrics with sufficient feedback
+def test_performance_metrics_with_feedback(client):
+    """Test that performance metrics are calculated with sufficient feedback."""
+    # Make predictions and add feedback
+    for i in range(15):
+        request_data = {
+            "distance_km": 350.5,
+            "estimated_delivery_days": 7,
+            "items_count": 2,
+            "freight_value": 25.80,
+            "product_category": "electronics",
+            "customer_state": "SP",
+            "order_weekday": 1
+        }
+        pred_response = client.post("/predict", json=request_data)
+        prediction_id = pred_response.json()["prediction_id"]
+        
+        # Alternate feedback
+        feedback_data = {"late_delivery": i % 2 == 0}
+        client.post(f"/feedback/{prediction_id}", json=feedback_data)
+    
+    # Get monitoring
+    response = client.get("/monitoring/summary")
+    data = response.json()
+    
+    perf = data["performance_metrics"]
+    assert perf["feedback_count"] == 15
+    assert perf["precision"] is not None
+    assert perf["recall"] is not None
+    assert perf["confusion_matrix"] is not None
+    assert perf["message"] is None
+
+
+# Test 15: Prediction shift detection
+def test_prediction_shift_detection(client):
+    """Test that shifted predictions are detected."""
+    from src.database import save_prediction
+    from datetime import datetime
+    import uuid
+    
+    # Manually insert predictions with high late_risk rate
+    for i in range(50):
+        save_prediction(
+            prediction_id=str(uuid.uuid4()),
+            timestamp=datetime.now().isoformat(),
+            model_version=config.MODEL_VERSION,
+            prediction="late_risk",  # All late_risk
+            probability=0.8,
+            features={
+                "distance_km": 400.0,
+                "estimated_delivery_days": 5.0,
+                "items_count": 2,
+                "freight_value": 30.0,
+                "product_category": "electronics",
+                "customer_state": "SP",
+                "order_weekday": 1
+            },
+            db_path=config.DB_PATH
+        )
+    
+    # Check shift detection
+    shift = detect_prediction_shift(config.DB_PATH)
+    
+    # Should detect shift (100% late_risk vs ~50% baseline)
+    assert shift["recent_late_rate"] > 0.9
+    assert shift["status"] == "shift_detected"
+    assert "exceeds" in shift["explanation"].lower()
+
+
+# Test 16: Input drift detection (PSI)
+def test_psi_calculation():
+    """Test PSI calculation for numeric features."""
+    # No drift case - values from same distribution
+    baseline_mean = 100.0
+    baseline_std = 20.0
+    # Generate values from exact baseline distribution
+    import numpy as np
+    np.random.seed(42)
+    current_values = list(np.random.normal(baseline_mean, baseline_std, 200))
+    
+    psi = calculate_psi(baseline_mean, baseline_std, current_values)
+    # PSI from same distribution should be low but may have some sampling variation
+    assert psi < 1.0, f"PSI for same distribution should be <1.0, got {psi:.4f}"
+    
+    # Drift case - significantly shifted mean
+    shifted_values = list(np.random.normal(baseline_mean + 60, baseline_std, 200))
+    psi_shifted = calculate_psi(baseline_mean, baseline_std, shifted_values)
+    # Significantly shifted should have higher PSI
+    assert psi_shifted > psi, "Shifted distribution should have higher PSI"
+    assert psi_shifted > 1.0, f"Shifted distribution PSI should be >1.0, got {psi_shifted:.4f}"
+
+
+# Test 17: Categorical drift detection
+def test_categorical_drift_detection():
+    """Test categorical drift detection."""
+    baseline_proportions = {"A": 0.5, "B": 0.3, "C": 0.2}
+    
+    # No drift case
+    normal_values = ["A"] * 50 + ["B"] * 30 + ["C"] * 20
+    max_drift, status = calculate_categorical_drift(baseline_proportions, normal_values)
+    assert status == "stable"
+    assert max_drift < 0.15
+    
+    # Drift case - category A becomes dominant
+    shifted_values = ["A"] * 80 + ["B"] * 10 + ["C"] * 10
+    max_drift_shifted, status_shifted = calculate_categorical_drift(baseline_proportions, shifted_values)
+    assert status_shifted == "drift_detected"
+    assert max_drift_shifted > 0.15
+
+
+# Test 18: One-class feedback handling
+def test_one_class_feedback(client):
+    """Test that one-class feedback shows appropriate message."""
+    # Make predictions with only one class of feedback
+    for i in range(12):
+        request_data = {
+            "distance_km": 350.5,
+            "estimated_delivery_days": 7,
+            "items_count": 2,
+            "freight_value": 25.80,
+            "product_category": "electronics",
+            "customer_state": "SP",
+            "order_weekday": 1
+        }
+        pred_response = client.post("/predict", json=request_data)
+        prediction_id = pred_response.json()["prediction_id"]
+        
+        # All same feedback
+        feedback_data = {"late_delivery": True}
+        client.post(f"/feedback/{prediction_id}", json=feedback_data)
+    
+    # Check metrics
+    perf = calculate_performance_metrics(config.DB_PATH)
+    assert perf["feedback_count"] >= config.MIN_FEEDBACK_FOR_METRICS
+    assert perf["message"] is not None
+    assert "one class" in perf["message"].lower()
+

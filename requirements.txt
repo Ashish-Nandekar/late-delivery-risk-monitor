@@ -2,6 +2,7 @@
 numpy==2.2.6
 pandas==2.2.3
 scikit-learn==1.6.1
+scipy>=1.14.0
 joblib==1.4.2
 
 # API packages (compatible versions)
@@ -13,6 +14,7 @@ starlette>=0.37.2,<0.41.0
 # Testing
 pytest==8.3.3
 httpx>=0.28.0
+requests>=2.31.0
 
 # Dashboard (will be installed separately for Stage 4 to avoid conflicts)
 # streamlit>=1.28.0
