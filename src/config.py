@@ -17,13 +17,21 @@ REPORTS_DIR = Path(os.getenv("REPORTS_DIR", PROJECT_ROOT / "reports"))
 DB_PATH = Path(os.getenv("DB_PATH", PROJECT_ROOT / "predictions.db"))
 
 # Model configuration
-MODEL_VERSION = "baseline-v1"
+MODEL_VERSION = "risk-v2"
 MODEL_PATH = MODELS_DIR / f"{MODEL_VERSION}.joblib"
 MODEL_METADATA_PATH = MODELS_DIR / f"{MODEL_VERSION}.json"
 
 # Training configuration
 TRAIN_TEST_SPLIT_DATE = "2018-07-01"
+VALIDATION_START_DATE = "2018-04-01"
 RANDOM_STATE = 42
+
+NUMERIC_FEATURES = (
+    "distance_km", "estimated_delivery_days", "items_count", "freight_value", "order_weekday"
+)
+CATEGORICAL_FEATURES = ("product_category", "customer_state")
+FEATURES = NUMERIC_FEATURES + CATEGORICAL_FEATURES
+MAX_BATCH_SIZE = 100
 
 # Monitoring configuration
 PSI_THRESHOLD = 0.1  # PSI > 0.1 flags drift for numeric features

@@ -38,6 +38,8 @@ def test_model_metadata_structure():
         "model_version",
         "created_at",
         "train_test_split_date",
+        "validation_size",
+        "decision_threshold",
         "features",
         "baseline_statistics",
         "metrics",
@@ -87,7 +89,7 @@ def test_no_leakage_in_model_features():
 
 
 def test_model_has_reasonable_performance():
-    """Test that model performs better than naive baseline."""
+    """Check that risk ranking beats chance and saves operating metrics."""
     if not MODEL_METADATA_PATH.exists():
         pytest.skip("Model not trained yet. Run 'python -m src.train' first.")
     
@@ -106,3 +108,11 @@ def test_model_has_reasonable_performance():
         f"ROC-AUC ({roc_auc:.3f}) should be at least 0.6 to be useful. "
         f"If this fails, the model may not be learning useful patterns."
     )
+    assert metrics["pr_auc"] > metrics["test_late_rate"], (
+        "PR-AUC should exceed the late-delivery prevalence baseline"
+    )
+    assert metrics["precision"] > metrics["test_late_rate"], (
+        "Selected-threshold precision should exceed the prevalence baseline"
+    )
+    assert 0 < metrics["decision_threshold"] < 1
+    assert 0 <= metrics["brier_score"] <= 1

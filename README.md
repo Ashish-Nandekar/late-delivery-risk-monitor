@@ -22,7 +22,7 @@ This project demonstrates:
 
 ### 🔮 Prediction API
 - Estimates delivery risk at order placement time
-- Returns `late_risk` or `low_risk` with probability
+- Returns a late-risk label and an experimental model score (not a calibrated probability)
 - Validates inputs against training data constraints
 - Rejects forbidden post-delivery fields (leakage prevention)
 - Tracks rejection counts by issue type
@@ -40,7 +40,7 @@ This project demonstrates:
 - **Input Quality:** Rejection counts by validation failure type
 
 ### 🎨 Dashboard
-- Interactive prediction form
+- One-click historical examples, CSV batches with row-level results, and manual entry with category dropdowns
 - Feedback submission interface
 - Real-time monitoring visualizations
 - Drift alerts and explanations
@@ -83,7 +83,7 @@ Source: https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce
 
 ~100k orders from 2016-2018 with delivery dates, geolocation, product categories, and freight values.
 
-**Target:** `late_delivery = 1` if delivered after estimated date, else 0.
+**Target:** `late_delivery = 1` if delivered after the promised calendar date. Delivery on the promised date counts as on time.
 
 ## Feature Engineering
 
@@ -101,10 +101,9 @@ All features use only information available at order placement:
 
 ## Model
 
-**Pipeline:** StandardScaler + OneHotEncoder + LogisticRegression  
-**Class Imbalance:** `class_weight='balanced'`  
-**Evaluation:** ROC-AUC, PR-AUC, precision, recall, confusion matrix  
-**Baseline Comparison:** Naive model (always predict low_risk)
+Training compares logistic regression, logistic regression with nonlinear spline features, and gradient boosting. Model selection uses validation average precision. The alert threshold maximizes F1 on the validation set. Fit and validation use outcomes observed before the next evaluation period.
+
+On 12,457 later Olist orders from July and August 2018, the selected model caught 44.5% of late orders and 6.8% of alerts were correct. Average precision was 0.076 against a 0.048 late-order rate. Its Brier score of 0.0492 was worse than the constant historical-rate baseline at 0.0456. The report also evaluates plain logistic regression on the same orders. The dashboard displays the score as an experimental signal for reviewing orders.
 
 **Artifact:** Complete pipeline saved with metadata including:
 - Feature list and allowed categories
@@ -126,12 +125,17 @@ pip install -r requirements.txt
 
 Installs data science, API, and testing packages.
 
-### 3. Install Dashboard (Optional)
+### 3. Install Dashboard (Optional, separate environment)
 ```bash
-pip install -r requirements-dashboard.txt
+python -m venv .venv-dashboard
+# Windows PowerShell:
+.venv-dashboard\Scripts\Activate.ps1
+# macOS/Linux instead:
+# source .venv-dashboard/bin/activate
+python -m pip install -r requirements-dashboard.txt
 ```
 
-**Note:** Streamlit has a dependency conflict with FastAPI, so it's installed separately.
+Run `python -m streamlit run src/dashboard.py` in this environment while the API runs in the core environment. The two frameworks require incompatible Starlette versions.
 
 ### 4. Download Data
 1. Go to https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce
@@ -161,9 +165,9 @@ python -m src.train
 ```
 Outputs:
 - Evaluation report with metrics
-- `models/baseline-v1.joblib` (trained pipeline)
-- `models/baseline-v1.json` (metadata)
-- `reports/baseline-v1_evaluation.json`
+- `models/risk-v2.joblib` (trained pipeline)
+- `models/risk-v2.json` (metadata)
+- `reports/risk-v2_evaluation.json`
 
 ### Start API
 ```bash
@@ -173,15 +177,19 @@ API available at `http://localhost:8000`
 
 Endpoints:
 - `GET /health` - API and model status
-- `POST /predict` - Make prediction
+- `GET /model` - Model inputs, examples, and held-out metrics
+- `POST /predict` - Score one order
+- `POST /predict/batch` - Score an `orders` array with a result or error per row
 - `POST /feedback/{prediction_id}` - Submit outcome
 - `GET /monitoring/summary` - Monitoring dashboard data
 
 ### Start Dashboard
 ```bash
-streamlit run src/dashboard.py
+python -m streamlit run src/dashboard.py
 ```
 Dashboard at `http://localhost:8501`
+
+Choose **Example order** and click **Predict example** to score an order without typing. Under **Upload CSV**, download the template and upload up to 100 orders. The optional `order_id` column is carried into the results download. Use the category and state codes listed on the page.
 
 ### Run Simulator
 ```bash
@@ -203,7 +211,7 @@ curl -X POST http://localhost:8000/predict \
     "estimated_delivery_days": 7,
     "items_count": 2,
     "freight_value": 25.80,
-    "product_category": "electronics",
+    "product_category": "informatica_acessorios",
     "customer_state": "SP",
     "order_weekday": 1
   }'
@@ -215,7 +223,7 @@ Response:
   "prediction_id": "550e8400-e29b-41d4-a716-446655440000",
   "prediction": "late_risk",
   "probability": 0.68,
-  "model_version": "baseline-v1",
+  "model_version": "risk-v2",
   "timestamp": "2024-01-15T10:30:00.123456"
 }
 ```
@@ -236,7 +244,7 @@ curl http://localhost:8000/monitoring/summary | jq
 
 ### Numeric Features (PSI)
 **Population Stability Index** compares distributions:
-- Divide range into 10 bins (baseline mean ± 3 std)
+- Build bins from training quantiles, including tails
 - Compare expected % (from baseline) vs actual % (recent)
 - PSI = Σ (actual% - expected%) × ln(actual% / expected%)
 - **Threshold:** PSI > 0.1 flags drift
@@ -258,10 +266,7 @@ curl http://localhost:8000/monitoring/summary | jq
 - Max drift = 20% → Drift detected
 
 ### Prediction Shift
-Compares recent late_risk rate to baseline:
-- Baseline: ~50% late_risk (from training)
-- Recent: 65% late_risk
-- Difference: 15% → Shift detected
+Compares the recent alert rate for the current model version with its validation alert rate. A difference over five percentage points triggers a shift alert.
 
 **Interpretation:** Shift indicates input conditions changed (e.g., longer distances) or model behavior shifted. Does NOT mean model is wrong—means investigate what changed.
 
@@ -278,18 +283,15 @@ python -m pytest tests/test_api.py -v
 python -m pytest --cov=src --cov-report=html
 ```
 
-**Test Coverage:**
-- 30 tests total (all passing)
-- 18 API tests (predictions, feedback, monitoring, validation)
-- 7 data preparation tests (leakage checks, feature engineering)
-- 5 model artifact tests (structure, performance, metadata)
+The suite covers predictions, batch validation, feedback, monitoring, feature engineering, leakage, and model artifacts.
 
 ## CI/CD
 
 GitHub Actions workflow (`.github/workflows/test.yml`):
 - Installs core dependencies
 - Runs pytest on every push/PR
-- 18 tests pass (model tests skip without trained model)
+- Creates deterministic synthetic data to smoke-test model artifact generation, then runs pytest
+- Synthetic CI metrics do not represent real-world model quality
 
 ## Project Structure
 
@@ -306,10 +308,10 @@ LateDeliveryRisk/
 │   ├── STAGE_*.md            # Stage summaries
 │   └── CI_FIXES.md           # CI compatibility notes
 ├── models/
-│   ├── baseline-v1.joblib    # Trained pipeline
-│   └── baseline-v1.json      # Metadata
+│   ├── risk-v2.joblib    # Trained pipeline
+│   └── risk-v2.json      # Metadata
 ├── reports/
-│   └── baseline-v1_evaluation.json
+│   └── risk-v2_evaluation.json
 ├── src/
 │   ├── config.py             # Configuration
 │   ├── data_prep.py          # Data loading and feature engineering
@@ -336,7 +338,7 @@ Edit `src/config.py` or set environment variables:
 ```python
 API_HOST = "127.0.0.1"
 API_PORT = 8000
-MODEL_VERSION = "baseline-v1"
+MODEL_VERSION = "risk-v2"
 PSI_THRESHOLD = 0.1
 CATEGORICAL_DRIFT_THRESHOLD = 0.15
 PREDICTION_SHIFT_THRESHOLD = 0.05
@@ -391,8 +393,8 @@ MIN_FEEDBACK_FOR_METRICS = 10
 5. **Why SQLite?**  
    Simple, file-based, zero-config. Perfect for portfolio demos. Production would use PostgreSQL or similar.
 
-6. **Why separate dashboard requirements?**  
-   FastAPI requires starlette <0.39, Streamlit requires >=0.40. Conflict avoided by optional installation.
+6. **Why a separate dashboard environment?**
+   The API pins Starlette for FastAPI, while current Streamlit releases require newer Starlette versions. Separate environments avoid the import conflict.
 
 ## License
 

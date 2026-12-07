@@ -5,33 +5,30 @@ Provides endpoints for predictions, feedback, and health checks.
 """
 import uuid
 import json
+import logging
+import sqlite3
+from contextlib import asynccontextmanager, closing
 from datetime import datetime
-from pathlib import Path
 from typing import Dict, Any, Optional
 
 import joblib
-from fastapi import FastAPI, HTTPException, status
-from pydantic import BaseModel, Field, field_validator
+import pandas as pd
+from fastapi import FastAPI, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field, ValidationError
 
-from src.config import (
-    FORBIDDEN_COLUMNS, MODEL_VERSION
-)
+from src import config
 from src.database import (
     init_database, save_prediction, save_feedback,
-    increment_rejection, DB_PATH
+    increment_rejection
 )
 from src.monitoring import get_monitoring_summary
 
 
-# Global state
-app = FastAPI(
-    title="Late Delivery Risk Predictor",
-    description="Estimates delivery risk at order placement time",
-    version="1.0.0"
-)
-
 model_pipeline = None
 model_metadata = None
+logger = logging.getLogger(__name__)
 
 
 def load_model():
@@ -53,25 +50,39 @@ def load_model():
             "Train the model first with 'python -m src.train'"
         )
     
-    model_pipeline = joblib.load(MODEL_PATH)
+    pipeline = joblib.load(MODEL_PATH)
     
     with open(MODEL_METADATA_PATH, "r") as f:
-        model_metadata = json.load(f)
+        metadata = json.load(f)
+    if tuple(metadata["features"]["all"]) != config.FEATURES:
+        raise ValueError("Model metadata has an incompatible feature schema.")
+    model_pipeline, model_metadata = pipeline, metadata
     
-    print(f"✓ Loaded model: {model_metadata['model_version']}")
+    print(f"[OK] Loaded model: {model_metadata['model_version']}")
     print(f"  Created: {model_metadata['created_at']}")
     print(f"  Features: {', '.join(model_metadata['features']['all'])}")
 
 
-@app.on_event("startup")
-async def startup_event():
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     """Initialize database and load model on startup."""
+    global model_pipeline, model_metadata
+    model_pipeline = model_metadata = None
+    init_database(config.DB_PATH)
     try:
-        init_database()
         load_model()
     except FileNotFoundError as e:
-        print(f"⚠ Startup warning: {e}")
+        print(f"[WARN] Startup warning: {e}")
         print("  API will start but /predict will fail until model is trained")
+    yield
+
+
+app = FastAPI(
+    title="Late Delivery Risk Predictor",
+    description="Estimates delivery risk at order placement time",
+    version="1.0.0",
+    lifespan=lifespan,
+)
 
 
 # Pydantic models for request/response validation
@@ -85,7 +96,7 @@ class PredictionRequest(BaseModel):
                 "estimated_delivery_days": 7,
                 "items_count": 2,
                 "freight_value": 25.80,
-                "product_category": "electronics",
+                "product_category": "informatica_acessorios",
                 "customer_state": "SP",
                 "order_weekday": 1
             }
@@ -100,15 +111,6 @@ class PredictionRequest(BaseModel):
     customer_state: str = Field(..., min_length=2, max_length=2, description="Two-letter state code")
     order_weekday: int = Field(..., ge=0, le=6, description="Day of week (0=Monday, 6=Sunday)")
     
-    @field_validator("distance_km", "estimated_delivery_days", "freight_value")
-    @classmethod
-    def check_positive(cls, v, info):
-        """Validate that numeric fields are non-negative."""
-        if v < 0:
-            raise ValueError(f"{info.field_name} must be non-negative")
-        return v
-
-
 class PredictionResponse(BaseModel):
     """Response model for prediction endpoint."""
     prediction_id: str
@@ -148,31 +150,44 @@ class HealthResponse(BaseModel):
     details: Optional[str] = None
 
 
-def validate_request_fields(request_dict: Dict[str, Any]) -> Optional[str]:
-    """
-    Validate that request contains only expected fields and no forbidden ones.
-    
-    Returns:
-        None if valid, error message otherwise
-    """
-    expected_fields = {
-        "distance_km", "estimated_delivery_days", "items_count", "freight_value",
-        "product_category", "customer_state", "order_weekday"
+class BatchPredictionRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    orders: list[dict[str, Any]] = Field(min_length=1, max_length=config.MAX_BATCH_SIZE)
+
+
+class BatchPredictionResult(BaseModel):
+    row: int
+    result: PredictionResponse | None = None
+    error: str | None = None
+
+
+def record_rejection(issue: str) -> None:
+    try:
+        increment_rejection(issue, config.DB_PATH)
+    except sqlite3.Error:
+        logger.exception("Could not record prediction rejection")
+
+
+def prediction_validation_errors(errors: list[dict]) -> list[dict]:
+    issue_types = {
+        "missing": "missing_field", "extra_forbidden": "unexpected_field",
+        "greater_than_equal": "out_of_range", "less_than_equal": "out_of_range",
+        "string_too_short": "out_of_range", "string_too_long": "out_of_range",
+        "finite_number": "out_of_range",
     }
-    
-    received_fields = set(request_dict.keys())
-    
-    # Check for unexpected fields
-    unexpected = received_fields - expected_fields
-    if unexpected:
-        return f"Unexpected fields: {', '.join(unexpected)}"
-    
-    # Check for forbidden post-delivery fields
-    forbidden_found = [field for field in FORBIDDEN_COLUMNS if field in received_fields]
-    if forbidden_found:
-        return f"Forbidden post-delivery fields detected: {', '.join(forbidden_found)}"
-    
-    return None
+    for issue in {issue_types.get(error["type"], "wrong_type") for error in errors}:
+        record_rejection(issue)
+    return [{key: error[key] for key in ("type", "loc", "msg")} for error in errors]
+
+
+@app.exception_handler(RequestValidationError)
+async def track_request_validation(request: Request, exc: RequestValidationError):
+    errors = exc.errors()
+    if request.url.path in {"/predict", "/predict/batch"}:
+        detail = prediction_validation_errors(errors)
+    else:
+        detail = [{key: error[key] for key in ("type", "loc", "msg")} for error in errors]
+    return JSONResponse(status_code=422, content={"detail": detail})
 
 
 def validate_categories(request: PredictionRequest) -> Optional[str]:
@@ -201,7 +216,7 @@ def validate_categories(request: PredictionRequest) -> Optional[str]:
 
 
 @app.get("/health", response_model=HealthResponse)
-async def health():
+def health():
     """
     Health check endpoint.
     
@@ -212,25 +227,26 @@ async def health():
     # Check database
     db_accessible = False
     try:
-        DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-        init_database()
-        db_accessible = True
-    except Exception as e:
+        if config.DB_PATH.is_file():
+            with closing(sqlite3.connect(config.DB_PATH)) as connection:
+                connection.execute("SELECT 1 FROM predictions LIMIT 1")
+                db_accessible = True
+    except sqlite3.Error:
         db_accessible = False
     
     # Determine overall status
     if model_loaded and db_accessible:
         status_str = "healthy"
         details = None
+    elif not model_loaded and not db_accessible:
+        status_str = "unhealthy"
+        details = "Model not loaded and database not accessible"
     elif not model_loaded:
         status_str = "degraded"
         details = f"Model not loaded. Train the model with 'python -m src.train' and restart the API."
-    elif not db_accessible:
+    else:
         status_str = "degraded"
         details = "Database not accessible"
-    else:
-        status_str = "unhealthy"
-        details = "Model not loaded and database not accessible"
     
     return HealthResponse(
         status=status_str,
@@ -241,67 +257,54 @@ async def health():
     )
 
 
-@app.post("/predict", response_model=PredictionResponse, status_code=status.HTTP_200_OK)
-async def predict(request: PredictionRequest):
-    """
-    Make a prediction for an order.
-    
-    Validates input, makes prediction, saves to database, and returns result.
-    """
-    # Check if model is loaded
+def require_model() -> None:
     if model_pipeline is None or model_metadata is None:
-        from src.config import DB_PATH
-        increment_rejection("missing_field", DB_PATH)  # Log as system error
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Model not loaded. Train the model first with 'python -m src.train'"
         )
-    
-    # Validate no unexpected fields (Pydantic already validates required fields and types)
-    request_dict = request.model_dump()
-    field_error = validate_request_fields(request_dict)
-    if field_error:
-        from src.config import DB_PATH
-        increment_rejection("unexpected_field", DB_PATH)
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=field_error
-        )
+
+
+@app.get("/model")
+def model_info():
+    require_model()
+    return {
+        "model_version": model_metadata["model_version"],
+        "threshold": model_metadata.get("decision_threshold", 0.5),
+        "allowed_categories": model_metadata.get("allowed_categories", {}),
+        "examples": model_metadata.get("examples", {}),
+        "metrics": model_metadata.get("metrics", {}),
+    }
+
+
+@app.post("/predict", response_model=PredictionResponse)
+def predict(request: PredictionRequest):
+    """Validate, score and persist a prediction for an order."""
+    require_model()
     
     # Validate categories
     category_error = validate_categories(request)
     if category_error:
-        from src.config import DB_PATH
-        increment_rejection("invalid_category", DB_PATH)
+        record_rejection("invalid_category")
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=category_error
         )
     
     # Prepare features in the correct order
-    feature_order = model_metadata["features"]["all"]
-    features_dict = {
-        "distance_km": request.distance_km,
-        "estimated_delivery_days": request.estimated_delivery_days,
-        "items_count": request.items_count,
-        "freight_value": request.freight_value,
-        "order_weekday": request.order_weekday,
-        "product_category": request.product_category,
-        "customer_state": request.customer_state
-    }
-    
-    # Create feature array in correct order
-    import pandas as pd
-    X = pd.DataFrame([features_dict])[feature_order]
+    features_dict = request.model_dump()
+    X = pd.DataFrame([features_dict], columns=config.FEATURES)
     
     # Make prediction
     try:
-        y_pred = model_pipeline.predict(X)[0]
         y_proba = model_pipeline.predict_proba(X)[0, 1]  # Probability of late delivery
-    except Exception as e:
+        threshold = float(model_metadata.get("decision_threshold", 0.5))
+        y_pred = int(y_proba >= threshold)
+    except Exception:
+        logger.exception("Prediction failed")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Prediction failed: {str(e)}"
+            detail="Prediction failed."
         )
     
     # Map prediction to label
@@ -313,7 +316,6 @@ async def predict(request: PredictionRequest):
     
     # Save to database
     try:
-        from src.config import DB_PATH
         save_prediction(
             prediction_id=prediction_id,
             timestamp=timestamp,
@@ -321,11 +323,11 @@ async def predict(request: PredictionRequest):
             prediction=prediction_label,
             probability=float(y_proba),
             features=features_dict,
-            db_path=DB_PATH
+            db_path=config.DB_PATH
         )
-    except Exception as e:
-        # Log but don't fail the request
-        print(f"Warning: Failed to save prediction to database: {e}")
+    except sqlite3.Error:
+        logger.exception("Could not save prediction")
+        raise HTTPException(status_code=503, detail="Prediction could not be saved. Retry later.")
     
     return PredictionResponse(
         prediction_id=prediction_id,
@@ -336,8 +338,27 @@ async def predict(request: PredictionRequest):
     )
 
 
+@app.post("/predict/batch", response_model=list[BatchPredictionResult])
+def predict_batch(batch: BatchPredictionRequest):
+    """Score rows independently and report their results in input order."""
+    require_model()
+    results = []
+    for row, order in enumerate(batch.orders, start=1):
+        try:
+            result = predict(PredictionRequest.model_validate(order))
+        except ValidationError as exc:
+            errors = prediction_validation_errors(exc.errors())
+            message = "; ".join(f"{'.'.join(map(str, item['loc']))}: {item['msg']}" for item in errors)
+            results.append(BatchPredictionResult(row=row, error=message))
+        except HTTPException as exc:
+            results.append(BatchPredictionResult(row=row, error=str(exc.detail)))
+        else:
+            results.append(BatchPredictionResult(row=row, result=result))
+    return results
+
+
 @app.post("/feedback/{prediction_id}", response_model=FeedbackResponse, status_code=status.HTTP_200_OK)
-async def submit_feedback(prediction_id: str, feedback: FeedbackRequest):
+def submit_feedback(prediction_id: str, feedback: FeedbackRequest):
     """
     Submit feedback for a prediction.
     
@@ -377,7 +398,7 @@ async def submit_feedback(prediction_id: str, feedback: FeedbackRequest):
 
 
 @app.get("/monitoring/summary")
-async def monitoring_summary():
+def monitoring_summary():
     """
     Get comprehensive monitoring summary.
     

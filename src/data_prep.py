@@ -11,7 +11,7 @@ import numpy as np
 from pathlib import Path
 from typing import Tuple
 
-from src.config import RAW_DATA_DIR, PROCESSED_DATA_DIR, FORBIDDEN_COLUMNS
+from src.config import RAW_DATA_DIR, PROCESSED_DATA_DIR, FORBIDDEN_COLUMNS, FEATURES
 
 
 def check_required_files() -> None:
@@ -32,18 +32,18 @@ def check_required_files() -> None:
             missing.append(filename)
     
     if missing:
-        print("\n❌ MISSING DATA FILES")
+        print("\nMISSING DATA FILES")
         print("\nThe following files are required but not found in data/raw/:\n")
         for filename in missing:
             print(f"  - {filename}")
-        print("\n📥 Download Instructions:")
+        print("\nDownload Instructions:")
         print("1. Go to: https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce")
         print("2. Download the dataset (requires Kaggle account)")
         print(f"3. Extract the files listed above to: {RAW_DATA_DIR.absolute()}")
         print("\nSee data/README.md for details.")
         raise FileNotFoundError(f"Missing {len(missing)} required data files. See above for instructions.")
     
-    print(f"✓ All {len(required_files)} required data files found in {RAW_DATA_DIR}")
+    print(f"[OK] All {len(required_files)} required data files found in {RAW_DATA_DIR}")
 
 
 def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -59,7 +59,7 @@ def haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> fl
     dlat = lat2 - lat1
     dlon = lon2 - lon1
     a = np.sin(dlat/2)**2 + np.cos(lat1) * np.cos(lat2) * np.sin(dlon/2)**2
-    c = 2 * np.arcsin(np.sqrt(a))
+    c = 2 * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
     
     # Radius of Earth in kilometers
     r = 6371
@@ -124,14 +124,20 @@ def prepare_training_data() -> pd.DataFrame:
     orders["order_estimated_delivery_date"] = pd.to_datetime(orders["order_estimated_delivery_date"])
     orders["order_delivered_customer_date"] = pd.to_datetime(orders["order_delivered_customer_date"])
     
-    # Create target: late_delivery
+    # Olist promises a calendar date, so deliveries on that day are on time.
+    orders = orders.dropna(subset=[
+        "order_purchase_timestamp", "order_estimated_delivery_date", "order_delivered_customer_date"
+    ])
     orders["late_delivery"] = (
-        orders["order_delivered_customer_date"] > orders["order_estimated_delivery_date"]
+        orders["order_delivered_customer_date"].dt.normalize()
+        > orders["order_estimated_delivery_date"].dt.normalize()
     ).astype(int)
+    orders["outcome_observed_at"] = orders["order_delivered_customer_date"]
     
     # Feature: estimated_delivery_days (known at purchase)
     orders["estimated_delivery_days"] = (
-        orders["order_estimated_delivery_date"] - orders["order_purchase_timestamp"]
+        orders["order_estimated_delivery_date"].dt.normalize()
+        - orders["order_purchase_timestamp"].dt.normalize()
     ).dt.total_seconds() / 86400
     
     # Feature: order_weekday
@@ -142,48 +148,28 @@ def prepare_training_data() -> pd.DataFrame:
         "order_id",
         "customer_id",
         "order_purchase_timestamp",
+        "outcome_observed_at",
         "late_delivery",
         "estimated_delivery_days",
         "order_weekday"
     ]].copy()
     
-    print("\nAggregating order items...")
-    
-    # Aggregate order items: count and total freight
-    items_agg = order_items.groupby("order_id").agg({
-        "order_item_id": "count",
-        "freight_value": "sum",
-        "product_id": "first",  # Pick first product for category
-        "seller_id": "first"     # Pick first seller for distance
-    }).reset_index()
-    
-    items_agg.columns = ["order_id", "items_count", "freight_value", "product_id", "seller_id"]
-    
-    # Merge with products to get category
-    items_agg = items_agg.merge(
-        products[["product_id", "product_category_name"]],
-        on="product_id",
-        how="left"
+    print("\nJoining order items before aggregation...")
+
+    # Keep each item and seller until distance is calculated. Using only the
+    # first seller/product misrepresented multi-seller and multi-category orders.
+    item_rows = order_items.merge(
+        products[["product_id", "product_category_name"]], on="product_id", how="left"
+    ).merge(
+        sellers[["seller_id", "seller_zip_code_prefix"]], on="seller_id", how="left"
     )
-    items_agg["product_category"] = items_agg["product_category_name"].fillna("unknown")
-    
-    # Merge orders with items
-    df = orders_clean.merge(items_agg, on="order_id", how="inner")
-    print(f"  Orders with items: {len(df):,}")
-    
-    # Merge with customer location
-    df = df.merge(
+    item_rows["product_category"] = item_rows["product_category_name"].fillna("unknown")
+
+    df = orders_clean.merge(
         customers[["customer_id", "customer_zip_code_prefix", "customer_state"]],
-        on="customer_id",
-        how="left"
-    )
-    
-    # Merge with seller location
-    df = df.merge(
-        sellers[["seller_id", "seller_zip_code_prefix"]],
-        on="seller_id",
-        how="left"
-    )
+        on="customer_id", how="left"
+    ).merge(item_rows, on="order_id", how="inner")
+    print(f"  Order items: {len(df):,}")
     
     print("\nCalculating distances...")
     
@@ -213,25 +199,34 @@ def prepare_training_data() -> pd.DataFrame:
     )
     
     df["distance_km"] = np.nan
-    df.loc[has_coords, "distance_km"] = df.loc[has_coords].apply(
-        lambda row: haversine_distance(
-            row["customer_lat"], row["customer_lng"],
-            row["seller_lat"], row["seller_lng"]
-        ),
-        axis=1
+    coords = df.loc[has_coords, ["customer_lat", "customer_lng", "seller_lat", "seller_lng"]]
+    df.loc[has_coords, "distance_km"] = haversine_distance(*coords.to_numpy().T)
+    
+    print(f"  Distance calculated for {has_coords.sum():,} items ({has_coords.mean()*100:.1f}%)")
+    
+    # Aggregate item-level distances and costs back to one row per order.
+    def most_common_category(values):
+        modes = values.mode()
+        return modes.iloc[0] if not modes.empty else "unknown"
+
+    df = df.groupby("order_id", as_index=False).agg(
+        order_purchase_timestamp=("order_purchase_timestamp", "first"),
+        outcome_observed_at=("outcome_observed_at", "first"),
+        late_delivery=("late_delivery", "first"),
+        estimated_delivery_days=("estimated_delivery_days", "first"),
+        order_weekday=("order_weekday", "first"),
+        customer_state=("customer_state", "first"),
+        distance_km=("distance_km", "mean"),
+        items_count=("order_item_id", "count"),
+        freight_value=("freight_value", "sum"),
+        product_category=("product_category", most_common_category)
     )
-    
-    # Fill missing distances with median (small percentage)
-    median_distance = df["distance_km"].median()
-    df["distance_km"] = df["distance_km"].fillna(median_distance)
-    
-    print(f"  Distance calculated for {has_coords.sum():,} orders ({has_coords.mean()*100:.1f}%)")
-    print(f"  Median distance: {median_distance:.1f} km")
-    
+
     # Select final features
     feature_columns = [
         "order_id",
         "order_purchase_timestamp",  # For train/test split, not a feature
+        "outcome_observed_at",       # For label availability, never used for inference
         "late_delivery",              # Target
         "distance_km",
         "estimated_delivery_days",
@@ -245,9 +240,16 @@ def prepare_training_data() -> pd.DataFrame:
     df_final = df[feature_columns].copy()
     
     # Drop any rows with missing target or critical features
-    df_final = df_final.dropna(subset=["late_delivery", "distance_km", "estimated_delivery_days"])
+    df_final = df_final.dropna(subset=list(FEATURES))
+    df_final = df_final[
+        df_final["estimated_delivery_days"].between(0, 365)
+        & df_final["distance_km"].between(0, 10000)
+        & df_final["freight_value"].between(0, 10000)
+        & df_final["items_count"].between(1, 100)
+        & (df_final["outcome_observed_at"] >= df_final["order_purchase_timestamp"])
+    ]
     
-    print(f"\n✓ Final dataset: {len(df_final):,} orders with {len(feature_columns)-3} features")
+    print(f"\n[OK] Final dataset: {len(df_final):,} orders with {len(FEATURES)} features")
     
     return df_final
 
@@ -259,7 +261,7 @@ def check_for_leakage(df: pd.DataFrame, feature_names: list) -> None:
     Raises ValueError if leakage is detected.
     """
     # Check feature names
-    forbidden_in_features = [col for col in FORBIDDEN_COLUMNS if col in feature_names]
+    forbidden_in_features = [col for col in (*FORBIDDEN_COLUMNS, "outcome_observed_at") if col in feature_names]
     if forbidden_in_features:
         raise ValueError(
             f"LEAKAGE DETECTED: Forbidden columns found in features: {forbidden_in_features}. "
@@ -277,7 +279,7 @@ def check_for_leakage(df: pd.DataFrame, feature_names: list) -> None:
             f"These columns contain post-delivery information and must not be used."
         )
     
-    print("✓ Leakage check passed: no forbidden post-delivery columns detected")
+    print("[OK] Leakage check passed: no forbidden post-delivery columns detected")
 
 
 def save_processed_data(df: pd.DataFrame, filename: str = "training_data.csv") -> None:
@@ -285,7 +287,7 @@ def save_processed_data(df: pd.DataFrame, filename: str = "training_data.csv") -
     PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
     output_path = PROCESSED_DATA_DIR / filename
     df.to_csv(output_path, index=False)
-    print(f"✓ Saved to {output_path}")
+    print(f"[OK] Saved to {output_path}")
 
 
 def get_class_balance(df: pd.DataFrame) -> Tuple[int, int, float]:
@@ -322,8 +324,7 @@ if __name__ == "__main__":
     print(f"  Late delivery:      {n_late:,} ({late_rate*100:.1f}%)")
     
     # Leakage check
-    feature_names = [col for col in df.columns 
-                     if col not in ["order_id", "order_purchase_timestamp", "late_delivery"]]
+    feature_names = list(FEATURES)
     print("\nRunning leakage check...")
     check_for_leakage(df, feature_names)
     
@@ -332,5 +333,5 @@ if __name__ == "__main__":
     save_processed_data(df)
     
     print("\n" + "=" * 60)
-    print("✓ Data preparation complete!")
+    print("[OK] Data preparation complete!")
     print("=" * 60)

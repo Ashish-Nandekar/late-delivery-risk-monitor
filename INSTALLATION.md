@@ -50,20 +50,35 @@ API available at: http://localhost:8000
 
 ## Optional: Dashboard (Stage 4)
 
-The Streamlit dashboard has a dependency conflict with FastAPI, so it's installed separately:
+The dashboard needs its own virtual environment. The core environment pins Starlette for FastAPI, while current Streamlit releases need a newer Starlette version.
 
 ```bash
+python -m venv .venv-dashboard
+# Windows PowerShell:
+.venv-dashboard\Scripts\Activate.ps1
+# macOS/Linux instead:
+# source .venv-dashboard/bin/activate
+python -m pip install --upgrade pip
 pip install -r requirements-dashboard.txt
+python -m streamlit run src/dashboard.py
 ```
 
-**Note:** This may upgrade `starlette` to a newer version compatible with both FastAPI and Streamlit.
+Keep the API running in the core environment (`python -m src.api`) while the dashboard runs in this environment.
+
+On Windows, you can start the dashboard without activating its environment.
+
+```powershell
+.\.venv-dashboard\Scripts\python.exe -m streamlit run src/dashboard.py
+```
 
 ## For CI/CD
 
 GitHub Actions automatically:
 1. Installs core dependencies from `requirements.txt`
-2. Runs pytest (18 tests pass, 5 model tests skip)
-3. No data download or model training needed
+2. Generates deterministic synthetic data and trains a smoke-test artifact
+3. Runs pytest against the application and artifact
+
+The synthetic CI dataset only checks that training and artifact loading work. It does not validate real delivery prediction quality.
 
 The workflow file is at `.github/workflows/test.yml`
 
@@ -71,14 +86,11 @@ The workflow file is at `.github/workflows/test.yml`
 
 ### Dependency Conflicts
 
-If you see conflicts between FastAPI and Streamlit:
-```bash
-# Uninstall conflicting packages
-pip uninstall streamlit starlette -y
+If Streamlit fails to import `DEFAULT_EXCLUDED_CONTENT_TYPES` from Starlette, it is running in the core environment with an older Starlette version. Create and activate the separate dashboard environment above, then install `requirements-dashboard.txt` there.
 
-# Reinstall in order
+If you need to recreate the core environment:
+```bash
 pip install -r requirements.txt
-pip install -r requirements-dashboard.txt
 ```
 
 ### Missing Data Files
@@ -96,7 +108,7 @@ If `python -m src.data_prep` fails:
 
 If `python -m src.api` shows "Model not loaded":
 ```bash
-# Train the model first
+python -m src.data_prep
 python -m src.train
 ```
 

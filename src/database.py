@@ -4,6 +4,7 @@ Database module for prediction and feedback storage.
 Uses SQLite to store predictions, feedback, and rejection counts.
 """
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Optional, Dict, Any
 from datetime import datetime
@@ -80,7 +81,7 @@ def init_database(db_path: Path = DB_PATH) -> None:
     conn.commit()
     conn.close()
     
-    print(f"✓ Database initialized at {db_path}")
+    print(f"[OK] Database initialized at {db_path}")
 
 
 def save_prediction(
@@ -133,32 +134,16 @@ def save_feedback(
         None if successful
         Error message if prediction_id not found or feedback already exists
     """
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    
-    # Check if prediction exists
-    cursor.execute("SELECT prediction_id FROM predictions WHERE prediction_id = ?", (prediction_id,))
-    if not cursor.fetchone():
-        conn.close()
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        cursor = conn.execute("""
+            INSERT OR IGNORE INTO feedback (prediction_id, timestamp, late_delivery)
+            SELECT prediction_id, ?, ? FROM predictions WHERE prediction_id = ?
+        """, (datetime.now().isoformat(), int(late_delivery), prediction_id))
+        if cursor.rowcount:
+            return None
+        if conn.execute("SELECT 1 FROM predictions WHERE prediction_id = ?", (prediction_id,)).fetchone():
+            return f"Feedback for prediction ID '{prediction_id}' already exists"
         return f"Prediction ID '{prediction_id}' not found"
-    
-    # Check if feedback already exists
-    cursor.execute("SELECT prediction_id FROM feedback WHERE prediction_id = ?", (prediction_id,))
-    if cursor.fetchone():
-        conn.close()
-        return f"Feedback for prediction ID '{prediction_id}' already exists"
-    
-    # Insert feedback
-    timestamp = datetime.now().isoformat()
-    cursor.execute("""
-        INSERT INTO feedback (prediction_id, timestamp, late_delivery)
-        VALUES (?, ?, ?)
-    """, (prediction_id, timestamp, int(late_delivery)))
-    
-    conn.commit()
-    conn.close()
-    
-    return None
 
 
 def increment_rejection(issue_type: str, db_path: Path = DB_PATH) -> None:
@@ -210,7 +195,7 @@ def get_all_predictions(db_path: Path = DB_PATH) -> list:
     return [dict(row) for row in rows]
 
 
-def get_predictions_with_feedback(db_path: Path = DB_PATH) -> list:
+def get_predictions_with_feedback(db_path: Path = DB_PATH, model_version: str | None = None) -> list:
     """Get only predictions that have feedback."""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
@@ -222,8 +207,9 @@ def get_predictions_with_feedback(db_path: Path = DB_PATH) -> list:
             f.late_delivery
         FROM predictions p
         INNER JOIN feedback f ON p.prediction_id = f.prediction_id
+        WHERE (? IS NULL OR p.model_version = ?)
         ORDER BY p.timestamp DESC
-    """)
+    """, (model_version, model_version))
     
     rows = cursor.fetchall()
     conn.close()
@@ -231,7 +217,8 @@ def get_predictions_with_feedback(db_path: Path = DB_PATH) -> list:
     return [dict(row) for row in rows]
 
 
-def get_recent_predictions(limit: int = 100, db_path: Path = DB_PATH) -> list:
+def get_recent_predictions(limit: int = 100, db_path: Path = DB_PATH,
+                           model_version: str | None = None) -> list:
     """Get the most recent N predictions."""
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
@@ -244,9 +231,10 @@ def get_recent_predictions(limit: int = 100, db_path: Path = DB_PATH) -> list:
             CASE WHEN f.prediction_id IS NOT NULL THEN 1 ELSE 0 END as has_feedback
         FROM predictions p
         LEFT JOIN feedback f ON p.prediction_id = f.prediction_id
+        WHERE (? IS NULL OR p.model_version = ?)
         ORDER BY p.timestamp DESC
         LIMIT ?
-    """, (limit,))
+    """, (model_version, model_version, limit))
     
     rows = cursor.fetchall()
     conn.close()
@@ -288,4 +276,4 @@ def get_prediction_stats(db_path: Path = DB_PATH) -> Dict[str, Any]:
 if __name__ == "__main__":
     print("Initializing database...")
     init_database()
-    print("✓ Database ready")
+    print("[OK] Database ready")

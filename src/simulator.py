@@ -82,7 +82,7 @@ def generate_shifted_sample(distribution: Dict[str, Any]) -> Dict[str, Any]:
     Modifications:
     - Increased distance (mean +50%)
     - Decreased delivery promises (mean -30%)
-    - Shifted category distribution (more electronics)
+    - Shifted category distribution (one dominant category)
     """
     import numpy as np
     
@@ -101,11 +101,11 @@ def generate_shifted_sample(distribution: Dict[str, Any]) -> Dict[str, Any]:
     freight_value = max(0, np.random.gamma(2.5, 10))
     order_weekday = random.randint(0, 6)
     
-    # Shifted categorical - favor "electronics" if available
+    # Make the rarest supported category dominant, including for Olist codes.
     product_categories = list(distribution["categorical_stats"]["product_category"].keys())
-    if "electronics" in product_categories:
-        # 60% electronics, rest distributed
-        category_probs = [0.6 if cat == "electronics" else 0.4 / (len(product_categories) - 1) 
+    if len(product_categories) > 1:
+        dominant = min(product_categories, key=distribution["categorical_stats"]["product_category"].get)
+        category_probs = [0.6 if cat == dominant else 0.4 / (len(product_categories) - 1)
                          for cat in product_categories]
     else:
         category_probs = [1.0 / len(product_categories)] * len(product_categories)
@@ -152,7 +152,7 @@ def simulate_traffic(mode: str, count: int, delay: float = 0.1):
     # Check API health
     try:
         health_response = requests.get(f"{api_url}/health", timeout=5)
-        if health_response.status_code != 200:
+        if health_response.status_code != 200 or health_response.json().get("status") != "healthy":
             print(f"✗ API not healthy: {health_response.json()}")
             return
     except Exception as e:
@@ -187,7 +187,7 @@ def simulate_traffic(mode: str, count: int, delay: float = 0.1):
         
         time.sleep(delay)
     
-    print(f"\n✓ Completed: {success_count}/{count} predictions successful")
+    print(f"\n[OK] Completed: {success_count}/{count} predictions successful")
     
     if mode == "shifted":
         print("\n" + "="*60)

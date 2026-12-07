@@ -23,7 +23,9 @@ jobs:
         python -m pip install --upgrade pip
         pip install -r requirements.txt
 
-    - name: Prepare deterministic CI training data
+    # Synthetic data only exercises artifact generation and test plumbing;
+    # it is not evidence of production model quality.
+    - name: Prepare deterministic CI smoke-test data
       run: |
         python - <<'PY'
         from pathlib import Path
@@ -48,6 +50,7 @@ jobs:
         data = pd.DataFrame({
             "order_id": [f"ci-{i}" for i in range(count)],
             "order_purchase_timestamp": dates,
+            "outcome_observed_at": dates + pd.Timedelta(days=3),
             "late_delivery": late,
             "distance_km": distance,
             "estimated_delivery_days": delivery_days,

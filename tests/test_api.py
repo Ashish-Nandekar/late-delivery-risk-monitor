@@ -571,3 +571,36 @@ def test_one_class_feedback(client):
     assert perf["message"] is not None
     assert "one class" in perf["message"].lower()
 
+
+def test_batch_scores_valid_rows_and_counts_rejected_rows(client):
+    valid = {
+        "distance_km": "350.5", "estimated_delivery_days": "7", "items_count": "2",
+        "freight_value": "25.80", "product_category": "electronics",
+        "customer_state": "SP", "order_weekday": "1",
+    }
+    response = client.post("/predict/batch", json={"orders": [
+        valid,
+        {**valid, "review_score": "5"},
+        {**valid, "estimated_delivery_days": "-1"},
+    ]})
+    assert response.status_code == 200
+    first, second, third = response.json()
+    assert first["row"] == 1 and first["result"]["prediction_id"]
+    assert second["row"] == 2 and "review_score" in second["error"]
+    assert third["row"] == 3 and "estimated_delivery_days" in third["error"]
+    assert get_prediction_stats(config.DB_PATH)["total_predictions"] == 1
+    assert get_rejection_counts(config.DB_PATH)["unexpected_field"] == 1
+    assert get_rejection_counts(config.DB_PATH)["out_of_range"] == 1
+
+
+def test_single_prediction_rejection_is_counted(client):
+    response = client.post("/predict", json={})
+    assert response.status_code == 422
+    assert get_rejection_counts(config.DB_PATH)["missing_field"] == 1
+
+
+def test_empirical_psi_includes_values_outside_training_range():
+    training = [0, 0, 2, 2]
+    assert calculate_psi(1, 1, training, [1], [0.5, 0.5]) == pytest.approx(0)
+    assert calculate_psi(1, 1, [100] * 4, [1], [0.5, 0.5]) > 0.1
+

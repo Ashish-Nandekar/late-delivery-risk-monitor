@@ -18,31 +18,33 @@ from src.database import (
 from src.config import (
     PSI_THRESHOLD, CATEGORICAL_DRIFT_THRESHOLD,
     PREDICTION_SHIFT_THRESHOLD, PREDICTION_SHIFT_WINDOW,
-    MIN_FEEDBACK_FOR_METRICS, MODEL_METADATA_PATH, DB_PATH
+    MIN_FEEDBACK_FOR_METRICS, MODEL_VERSION, DB_PATH
 )
+from src import config
 
 
 def load_baseline_statistics() -> Dict[str, Any]:
     """Load baseline statistics from model metadata."""
-    if not MODEL_METADATA_PATH.exists():
+    model_metadata_path = config.MODEL_METADATA_PATH
+    if not model_metadata_path.exists():
         raise FileNotFoundError(
-            f"Model metadata not found at {MODEL_METADATA_PATH}. "
+            f"Model metadata not found at {model_metadata_path}. "
             "Train the model first with 'python -m src.train'"
         )
     
-    with open(MODEL_METADATA_PATH, "r") as f:
+    with open(model_metadata_path, "r") as f:
         metadata = json.load(f)
     
     return metadata["baseline_statistics"]
 
 
-def calculate_psi(baseline_mean: float, baseline_std: float, 
-                  current_values: List[float]) -> float:
+def calculate_psi(baseline_mean: float, baseline_std: float,
+                  current_values: List[float], cut_points=None, bin_proportions=None) -> float:
     """
     Calculate Population Stability Index (PSI) for a numeric feature.
     
     Compares the distribution of current values against baseline statistics.
-    Uses 10 equal-width bins based on baseline mean ± 3 std deviations.
+    Uses empirical training bins when available and a normal approximation for older metadata.
     
     PSI = sum((current_pct - baseline_pct) * ln(current_pct / baseline_pct))
     
@@ -57,28 +59,23 @@ def calculate_psi(baseline_mean: float, baseline_std: float,
     if len(current_values) == 0:
         return 0.0
     
-    # Define bins: mean ± 3 std, divided into 10 bins
-    lower_bound = baseline_mean - 3 * baseline_std
-    upper_bound = baseline_mean + 3 * baseline_std
-    bins = np.linspace(lower_bound, upper_bound, 11)
-    
-    # For baseline, assume normal distribution
-    # Approximate baseline percentages per bin using normal distribution
-    from scipy import stats
-    baseline_dist = stats.norm(baseline_mean, baseline_std)
-    baseline_percentages = []
-    for i in range(len(bins) - 1):
-        pct = baseline_dist.cdf(bins[i + 1]) - baseline_dist.cdf(bins[i])
-        baseline_percentages.append(max(pct, 0.0001))  # Avoid zero
-    
-    # Normalize to sum to 1
-    baseline_percentages = np.array(baseline_percentages)
-    baseline_percentages = baseline_percentages / baseline_percentages.sum()
-    
-    # Calculate current distribution
+    if cut_points is not None and bin_proportions is not None:
+        bins = [-np.inf, *cut_points, np.inf]
+        expected = np.asarray(bin_proportions)
+    elif baseline_std > 0:
+        from scipy.stats import norm
+        cuts = np.linspace(baseline_mean - 3 * baseline_std, baseline_mean + 3 * baseline_std, 9)
+        bins = [-np.inf, *cuts, np.inf]
+        expected = np.diff(norm.cdf(bins, loc=baseline_mean, scale=baseline_std))
+    else:
+        bins = [-np.inf, baseline_mean, np.nextafter(baseline_mean, np.inf), np.inf]
+        expected = np.array([0.0, 1.0, 0.0])
+
     current_counts, _ = np.histogram(current_values, bins=bins)
-    current_percentages = current_counts / len(current_values)
-    current_percentages = np.maximum(current_percentages, 0.0001)  # Avoid zero
+    current_percentages = np.maximum(current_counts / len(current_values), 0.0001)
+    current_percentages /= current_percentages.sum()
+    baseline_percentages = np.maximum(expected, 0.0001)
+    baseline_percentages /= baseline_percentages.sum()
     
     # Calculate PSI
     psi = np.sum((current_percentages - baseline_percentages) * 
@@ -151,13 +148,13 @@ def detect_input_drift(db_path: Path = DB_PATH) -> Dict[str, Any]:
     baseline_stats = load_baseline_statistics()
     
     # Get recent predictions
-    recent = get_recent_predictions(PREDICTION_SHIFT_WINDOW, db_path)
+    recent = get_recent_predictions(PREDICTION_SHIFT_WINDOW, db_path, MODEL_VERSION)
     
-    if len(recent) == 0:
+    if len(recent) < MIN_FEEDBACK_FOR_METRICS:
         return {
             "numeric_features": {},
             "categorical_features": {},
-            "message": "No predictions available for drift detection"
+            "message": f"Input drift needs at least {MIN_FEEDBACK_FOR_METRICS} scored orders."
         }
     
     drift_report = {
@@ -180,7 +177,9 @@ def detect_input_drift(db_path: Path = DB_PATH) -> Dict[str, Any]:
         psi = calculate_psi(
             baseline["mean"],
             baseline["std"],
-            values
+            values,
+            baseline.get("cut_points"),
+            baseline.get("bin_proportions"),
         )
         
         drift_report["numeric_features"][feature] = {
@@ -216,7 +215,7 @@ def detect_prediction_shift(db_path: Path = DB_PATH) -> Dict[str, Any]:
     """
     Detect prediction shift (change in late_risk rate).
     
-    Compares recent predictions against baseline late delivery rate.
+    Compares recent alert frequency with the validation alert frequency.
     
     Returns:
         {
@@ -231,20 +230,20 @@ def detect_prediction_shift(db_path: Path = DB_PATH) -> Dict[str, Any]:
     """
     # Load baseline
     baseline_stats = load_baseline_statistics()
-    baseline_late_rate = baseline_stats["baseline_late_rate"]
+    baseline_late_rate = baseline_stats.get("baseline_alert_rate", baseline_stats["baseline_late_rate"])
     
     # Get recent predictions
-    recent = get_recent_predictions(PREDICTION_SHIFT_WINDOW, db_path)
+    recent = get_recent_predictions(PREDICTION_SHIFT_WINDOW, db_path, MODEL_VERSION)
     
-    if len(recent) == 0:
+    if len(recent) < MIN_FEEDBACK_FOR_METRICS:
         return {
             "baseline_late_rate": baseline_late_rate,
             "recent_late_rate": None,
             "difference": None,
             "threshold": PREDICTION_SHIFT_THRESHOLD,
             "status": "insufficient_data",
-            "sample_size": 0,
-            "explanation": "No predictions available. Make predictions to monitor shift."
+            "sample_size": len(recent),
+            "explanation": f"Prediction shift needs at least {MIN_FEEDBACK_FOR_METRICS} scored orders."
         }
     
     # Calculate recent late_risk rate
@@ -296,7 +295,7 @@ def calculate_performance_metrics(db_path: Path = DB_PATH) -> Dict[str, Any]:
         }
     """
     # Get predictions with feedback
-    with_feedback = get_predictions_with_feedback(db_path)
+    with_feedback = get_predictions_with_feedback(db_path, MODEL_VERSION)
     
     feedback_count = len(with_feedback)
     
@@ -415,7 +414,7 @@ if __name__ == "__main__":
     
     summary = get_monitoring_summary()
     
-    print("\n📊 Prediction Statistics:")
+    print("\nPrediction Statistics:")
     print(f"  Total: {summary['prediction_stats']['total_predictions']}")
     print(f"  Late risk: {summary['prediction_stats']['late_risk_count']} "
           f"({summary['prediction_stats']['late_risk_percentage']:.1%})")
@@ -433,14 +432,14 @@ if __name__ == "__main__":
     print(f"  Status: {shift['status']}")
     print(f"  {shift['explanation']}")
     
-    print("\n🔍 Input Drift:")
+    print("\nInput Drift:")
     drift = summary['input_drift']
     for feature, info in drift.get('numeric_features', {}).items():
         print(f"  {feature}: PSI={info['psi']:.4f} ({info['status']})")
     for feature, info in drift.get('categorical_features', {}).items():
         print(f"  {feature}: max_drift={info['max_drift']:.4f} ({info['status']})")
     
-    print("\n✅ Performance Metrics:")
+    print("\nPerformance Metrics:")
     perf = summary['performance_metrics']
     if perf['message']:
         print(f"  {perf['message']}")
