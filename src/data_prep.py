@@ -10,11 +10,8 @@ import pandas as pd
 import numpy as np
 from pathlib import Path
 from typing import Tuple
-import warnings
 
 from src.config import RAW_DATA_DIR, PROCESSED_DATA_DIR, FORBIDDEN_COLUMNS
-
-warnings.filterwarnings('ignore', category=pd.errors.SettingWithCopyWarning)
 
 
 def check_required_files() -> None:
