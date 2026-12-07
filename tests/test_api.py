@@ -368,7 +368,7 @@ def test_health_endpoint_no_model(temp_dirs):
 
 
 # Test 12: Monitoring endpoint returns summary
-def test_monitoring_endpoint(client):
+def test_monitoring_endpoint(client, mock_model):
     """Test that monitoring endpoint returns comprehensive summary."""
     # Make some predictions first
     for i in range(5):
@@ -405,7 +405,7 @@ def test_monitoring_endpoint(client):
 
 
 # Test 13: Insufficient feedback handling
-def test_insufficient_feedback_metrics(client):
+def test_insufficient_feedback_metrics(client, mock_model):
     """Test that insufficient feedback shows appropriate message."""
     # Make a prediction (no feedback)
     request_data = {
@@ -421,6 +421,8 @@ def test_insufficient_feedback_metrics(client):
     
     # Get monitoring
     response = client.get("/monitoring/summary")
+    
+    assert response.status_code == 200
     data = response.json()
     
     perf = data["performance_metrics"]
@@ -431,7 +433,7 @@ def test_insufficient_feedback_metrics(client):
 
 
 # Test 14: Performance metrics with sufficient feedback
-def test_performance_metrics_with_feedback(client):
+def test_performance_metrics_with_feedback(client, mock_model):
     """Test that performance metrics are calculated with sufficient feedback."""
     # Make predictions and add feedback
     for i in range(15):
@@ -453,6 +455,8 @@ def test_performance_metrics_with_feedback(client):
     
     # Get monitoring
     response = client.get("/monitoring/summary")
+    
+    assert response.status_code == 200
     data = response.json()
     
     perf = data["performance_metrics"]
@@ -464,7 +468,7 @@ def test_performance_metrics_with_feedback(client):
 
 
 # Test 15: Prediction shift detection
-def test_prediction_shift_detection(client):
+def test_prediction_shift_detection(client, mock_model):
     """Test that shifted predictions are detected."""
     from src.database import save_prediction
     from datetime import datetime

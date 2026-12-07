@@ -111,3 +111,17 @@ This document records design choices made during development.
 
 ---
 
+### 16. Dashboard Technology
+**Decision:** Streamlit for the UI dashboard. Installed separately via `requirements-dashboard.txt` to avoid FastAPI/Streamlit dependency conflicts.
+
+**Reason:** Streamlit is simple, requires minimal code, and perfect for portfolio demos. Installing separately avoids starlette version conflicts between FastAPI (<0.39) and Streamlit (>=0.40).
+
+---
+
+### 17. Sample Data Labeling
+**Decision:** Dashboard clearly labels all sample data as "Demo Only" and warns against use with real customer information.
+
+**Reason:** This is a portfolio demonstration, not a production tool. Clear warnings prevent misuse and set appropriate expectations.
+
+---
+
