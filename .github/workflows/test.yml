@@ -22,6 +22,48 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         pip install -r requirements.txt
+
+    - name: Prepare deterministic CI training data
+      run: |
+        python - <<'PY'
+        from pathlib import Path
+        import numpy as np
+        import pandas as pd
+
+        rng = np.random.default_rng(42)
+        count = 1200
+        distance = rng.uniform(25, 1200, count)
+        delivery_days = rng.uniform(3, 30, count)
+        items = rng.integers(1, 6, count)
+        freight = rng.uniform(5, 150, count)
+        weekday = rng.integers(0, 7, count)
+        categories = rng.choice(["electronics", "books", "clothing", "home"], count)
+        states = rng.choice(["SP", "RJ", "MG", "RS", "PR"], count)
+
+        # A stable, learnable relationship gives CI a lightweight stand-in for
+        # the Kaggle data, which is intentionally not checked into the repo.
+        score = (distance / 500) - (delivery_days / 22) + rng.normal(0, 0.45, count)
+        late = (score > np.median(score)).astype(int)
+        dates = pd.date_range("2017-01-01", periods=count, freq="D")
+        data = pd.DataFrame({
+            "order_id": [f"ci-{i}" for i in range(count)],
+            "order_purchase_timestamp": dates,
+            "late_delivery": late,
+            "distance_km": distance,
+            "estimated_delivery_days": delivery_days,
+            "items_count": items,
+            "freight_value": freight,
+            "product_category": categories,
+            "customer_state": states,
+            "order_weekday": weekday,
+        })
+        output = Path("data/processed/training_data.csv")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        data.to_csv(output, index=False)
+        PY
+
+    - name: Train model for tests
+      run: python -m src.train
     
     - name: Run tests
       run: |
